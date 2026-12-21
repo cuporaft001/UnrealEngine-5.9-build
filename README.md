@@ -1,3 +1,7 @@
+> **Independently maintained modified fork of Unreal Engine 5.9.** This repository is maintained independently by cuporaft001 and includes custom Win64 engine-build, checkpoint, and packaging automation. It is not an official Epic Games distribution and is not supported or endorsed by Epic Games.
+>
+> Unreal Engine source code and modifications derived from it remain subject to the Epic Games Unreal Engine End User License Agreement included in [LICENSE.txt](LICENSE.txt). Do not apply MIT, GPL, or another license to the engine code. By downloading or using the engine, recipients agree to the EULA.
+
 Unreal Engine
 =============
 
