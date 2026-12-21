@@ -1,0 +1,237 @@
+name: Package UE 5.9 Engine into Release Parts
+
+on:
+  workflow_call:
+    inputs:
+      engine_sha:
+        description: "Exact source commit SHA with a successful checkpoint release"
+        required: true
+        type: string
+  push:
+    tags:
+      - "ue59-engine-package-*"
+  workflow_dispatch:
+    inputs:
+      engine_sha:
+        description: "Exact source commit SHA with a successful checkpoint release"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ue59-engine-package-${{ inputs.engine_sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  package-engine:
+    name: Restore completed engine and publish split release
+    runs-on: windows-2022
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ENGINE_SHA: ${{ inputs.engine_sha || github.sha }}
+      CHUNK_BYTES: "1900000000"
+    steps:
+      - name: Checkout exact engine source revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.engine_sha || github.sha }}
+          fetch-depth: 1
+          lfs: false
+          submodules: false
+
+      - name: Restore Unreal third-party dependencies on packaging runner
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          $dependencyTool = Join-Path $env:GITHUB_WORKSPACE "Engine\Binaries\DotNET\GitDependencies\win-x64\GitDependencies.exe"
+          if (-not (Test-Path $dependencyTool)) { throw "GitDependencies.exe is missing: $dependencyTool" }
+          # The packager needs Git dependencies, not local redistributable installation or version registration.
+          & $dependencyTool --prompt
+          if ($LASTEXITCODE -ne 0) { throw "GitDependencies failed with exit code $LASTEXITCODE" }
+
+      - name: Verify completed checkpoint release
+        shell: pwsh
+        run: |
+          if ($env:ENGINE_SHA -notmatch '^[0-9a-fA-F]{40}$') { throw "engine_sha must be a full 40-character commit SHA" }
+          $tag = "ue59-checkpoint-$env:ENGINE_SHA"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) { throw "No checkpoint release exists for $env:ENGINE_SHA" }
+          $dir = Join-Path $env:RUNNER_TEMP "checkpoint-input"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern "engine-build-status.txt" --dir $dir
+          if ($LASTEXITCODE -ne 0) { throw "Engine build success marker is missing" }
+          $status = (Get-Content (Join-Path $dir "engine-build-status.txt") -Raw).Trim()
+          if ($status -ne "SUCCESS $env:ENGINE_SHA") { throw "Engine build is not marked successful for this commit" }
+
+      - name: Download and verify final checkpoint
+        shell: pwsh
+        run: |
+          $tag = "ue59-checkpoint-$env:ENGINE_SHA"
+          $dir = Join-Path $env:RUNNER_TEMP "checkpoint-input"
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern "checkpoint-latest.txt" --dir $dir
+          if ($LASTEXITCODE -ne 0) { throw "Checkpoint manifest is missing" }
+          $manifestLines = Get-Content (Join-Path $dir "checkpoint-latest.txt")
+          $generation = $manifestLines[0].Trim()
+          if ($generation -notmatch '^checkpoint-[A-Za-z0-9T-]+$') { throw "Invalid checkpoint generation name" }
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern "$generation.part*" --dir $dir
+          if ($LASTEXITCODE -ne 0) { throw "Checkpoint parts could not be downloaded" }
+          $hashEntries = @($manifestLines | Select-Object -Skip 1)
+          if (-not $hashEntries) { throw "Checkpoint manifest has no SHA-256 entries" }
+          foreach ($line in $hashEntries) {
+            if ($line -notmatch '^sha256=([^|]+)\|([0-9A-Fa-f]{64})$') { throw "Invalid checkpoint hash entry: $line" }
+            $partPath = Join-Path $dir $Matches[1]
+            if (-not (Test-Path $partPath)) { throw "Checkpoint part missing: $($Matches[1])" }
+            $actual = (Get-FileHash $partPath -Algorithm SHA256).Hash
+            if ($actual -ne $Matches[2]) { throw "Checkpoint SHA-256 mismatch: $($Matches[1])" }
+          }
+          $restoreScript = @'
+          import os, sys, tarfile
+          folder, destination, list_path = sys.argv[1:4]
+          with open(list_path, encoding="ascii") as f:
+              names = [line.strip() for line in f if line.strip()]
+          parts = [os.path.join(folder, name) for name in names]
+          if not parts or any(not os.path.isfile(p) for p in parts):
+              raise SystemExit("An Engine archive part is missing")
+
+          class PartReader:
+              def __init__(self, paths):
+                  self.paths, self.index, self.current = paths, 0, None
+              def read(self, size=-1):
+                  if size is None or size < 0:
+                      chunks = []
+                      while True:
+                          block = self.read(1024 * 1024)
+                          if not block: break
+                          chunks.append(block)
+                      return b"".join(chunks)
+                  chunks, remaining = [], size
+                  while remaining > 0:
+                      if self.current is None:
+                          if self.index >= len(self.paths): break
+                          self.current = open(self.paths[self.index], "rb")
+                      block = self.current.read(remaining)
+                      if not block:
+                          self.current.close()
+                          self.current = None
+                          self.index += 1
+                          continue
+                      chunks.append(block)
+                      remaining -= len(block)
+                  return b"".join(chunks)
+              def close(self):
+                  if self.current is not None:
+                      self.current.close()
+                      self.current = None
+
+          reader = PartReader(parts)
+          try:
+              with tarfile.open(fileobj=reader, mode="r|") as tf:
+                  tf.extractall(destination)
+          finally:
+              reader.close()
+          for part in parts:
+              if os.path.exists(part): os.remove(part)
+          print("Stream-restored Engine from", len(parts), "parts without creating a combined tar")
+          '@
+          $restoreScript | python - $dir $generation $env:GITHUB_WORKSPACE
+          if ($LASTEXITCODE -ne 0) { throw "Checkpoint extraction failed" }
+          if (-not (Test-Path "Engine/Binaries/Win64/UnrealEditor.exe")) { throw "UnrealEditor.exe missing from completed checkpoint" }
+
+      - name: Create timestamp-preserving Engine tar and split it
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP "engine-release-assets"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $archiveScript = @'
+          import os, sys, tarfile
+          root, outdir, sha, chunk_size = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+
+          def keep(info):
+              components = info.name.replace("\\", "/").split("/")
+              if any(p in ("Saved", "DerivedDataCache", ".git") for p in components):
+                  return None
+              return info
+
+          class ChunkedWriter:
+              def __init__(self, folder, prefix, size):
+                  self.folder, self.prefix, self.chunk_size = folder, prefix, size
+                  self.part_count, self.total, self.current, self.current_size = 0, 0, None, 0
+              def _open_part(self):
+                  name = os.path.join(self.folder, self.prefix + str(self.part_count).zfill(3))
+                  self.current = open(name, "wb")
+                  self.current_size = 0
+                  self.part_count += 1
+              def write(self, data):
+                  view, offset = memoryview(data), 0
+                  while offset < len(view):
+                      if self.current is None: self._open_part()
+                      count = min(len(view) - offset, self.chunk_size - self.current_size)
+                      self.current.write(view[offset:offset + count])
+                      self.current_size += count
+                      self.total += count
+                      offset += count
+                      if self.current_size == self.chunk_size:
+                          self.current.close()
+                          self.current = None
+                  return len(view)
+              def flush(self):
+                  if self.current is not None: self.current.flush()
+              def close(self):
+                  if self.current is not None:
+                      self.current.flush()
+                      self.current.close()
+                      self.current = None
+
+          prefix = "UE59-Win64-Engine-" + sha + ".part"
+          writer = ChunkedWriter(outdir, prefix, chunk_size)
+          engine = os.path.join(root, "Engine")
+          try:
+              with tarfile.open(fileobj=writer, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+                  tf.add(engine, arcname="Engine", recursive=True, filter=keep)
+          finally:
+              writer.close()
+          print("Engine tar bytes:", writer.total, "parts:", writer.part_count)
+          '@
+          $archiveScript | python - $env:GITHUB_WORKSPACE $outDir $env:ENGINE_SHA $env:CHUNK_BYTES
+          if ($LASTEXITCODE -ne 0) { throw "Engine tar/split failed" }
+          $parts = Get-ChildItem $outDir -Filter "UE59-Win64-Engine-$env:ENGINE_SHA.part*" -File | Sort-Object Name
+          if (-not $parts) { throw "No Engine archive parts were produced" }
+          foreach ($part in $parts) {
+            if ($part.Length -ge 2000000000) { throw "Release asset is too large: $($part.Name)" }
+          }
+          $manifestLines = @("commit=$env:ENGINE_SHA", "parts=$($parts.Count)", "chunk_bytes=$env:CHUNK_BYTES")
+          foreach ($part in $parts) {
+            $hash = (Get-FileHash $part.FullName -Algorithm SHA256).Hash
+            $manifestLines += "sha256=$($part.Name)|$hash"
+          }
+          Set-Content -Path (Join-Path $outDir "engine-release-manifest.txt") -Value $manifestLines -Encoding ascii
+
+      - name: Publish Engine release assets
+        shell: pwsh
+        run: |
+          $short = $env:ENGINE_SHA.Substring(0,8)
+          $tag = "ue59-win64-$short"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --repo $env:GITHUB_REPOSITORY --draft --target $env:ENGINE_SHA --title "Unreal Engine 5.9 Win64 $short" --notes "Independently maintained modified fork of Unreal Engine 5.9 by cuporaft001; not an official Epic Games distribution. Licensed under the Epic Games Unreal Engine EULA included in LICENSE.txt. Source commit: $env:ENGINE_SHA. Assets are consecutive parts of a timestamp-preserving PAX tar archive."
+            if ($LASTEXITCODE -ne 0) { throw "Could not create Engine draft release" }
+          }
+          $dir = Join-Path $env:RUNNER_TEMP "engine-release-assets"
+          $assets = @(Get-ChildItem $dir -File | ForEach-Object { $_.FullName })
+          & gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Engine release asset upload failed" }
+          gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false
+          if ($LASTEXITCODE -ne 0) { throw "Could not publish Engine release" }
+          Write-Host "Published release tag: $tag"
+
+      - name: Upload packaging manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: UE59-Engine-Package-Manifest-${{ github.run_id }}
+          path: ${{ runner.temp }}/engine-release-assets/engine-release-manifest.txt
+          if-no-files-found: ignore
+          retention-days: 7
