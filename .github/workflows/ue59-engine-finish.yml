@@ -1,0 +1,33 @@
+name: UE 5.9 Finish Engine Build and Package
+
+run-name: UE 5.9 finish ${{ inputs.engine_source_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine_source_sha:
+        description: "Exact UE 5.9 source commit to finish building (last attempted source revision)"
+        required: true
+        default: "57158df66100894d30bfab1ef1050c8ca62b4707"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ue59-finish-${{ inputs.engine_source_sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Continue or finish UnrealEditor build
+    uses: ./.github/workflows/ue5-engine-build.yml
+    with:
+      engine_source_sha: ${{ inputs.engine_source_sha }}
+
+  package:
+    name: Package completed Win64 engine
+    needs: build
+    uses: ./.github/workflows/ue5-engine-package.yml
+    with:
+      engine_sha: ${{ inputs.engine_source_sha }}
