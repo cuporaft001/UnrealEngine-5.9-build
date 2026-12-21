@@ -1,0 +1,58 @@
+name: UE 5.9 Public Windows Runner Capacity Probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ue59-public-runner-capacity-probe
+  cancel-in-progress: true
+
+jobs:
+  inspect-runner:
+    name: Inspect public Windows runner
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Report CPU, RAM, disks and Visual Studio C++ toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Write-Host "=== OS ==="
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, OSArchitecture
+          Write-Host "=== CPU ==="
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors
+          Write-Host "=== RAM ==="
+          $memory = Get-CimInstance Win32_ComputerSystem
+          [pscustomobject]@{
+            TotalRAM_GB = [math]::Round($memory.TotalPhysicalMemory / 1GB, 2)
+          } | Format-List
+          Write-Host "=== DISKS ==="
+          Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" |
+            Select-Object DeviceID,
+              @{Name="Size_GB";Expression={[math]::Round($_.Size / 1GB, 2)}},
+              @{Name="Free_GB";Expression={[math]::Round($_.FreeSpace / 1GB, 2)}} |
+            Format-Table -AutoSize
+          Write-Host "=== GITHUB WORKSPACE ==="
+          Write-Host "GITHUB_WORKSPACE=$env:GITHUB_WORKSPACE"
+          $workspaceDrive = [System.IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE).TrimEnd('\')
+          $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$workspaceDrive'"
+          if (-not $disk) { throw "Cannot inspect workspace disk $workspaceDrive" }
+          $freeGB = [math]::Round($disk.FreeSpace / 1GB, 2)
+          Write-Host "WORKSPACE_FREE_GB=$freeGB"
+          Write-Host "=== VISUAL STUDIO / MSVC ==="
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
+          if (Test-Path $vswhere) {
+            & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          } else {
+            Write-Host "vswhere.exe not found"
+          }
+          $cl = Get-Command cl.exe -ErrorAction SilentlyContinue
+          if ($cl) { Write-Host "CL_EXE=$($cl.Source)" } else { Write-Host "cl.exe is not on PATH outside a VS developer shell" }
+          if ($freeGB -ge 40) {
+            Write-Host "::notice::Runner meets the 40 GB workspace preflight threshold."
+          } else {
+            Write-Host "::warning::Runner has less than 40 GB free on the workspace volume; the current UE5 build workflow will stop before downloading dependencies."
+          }
