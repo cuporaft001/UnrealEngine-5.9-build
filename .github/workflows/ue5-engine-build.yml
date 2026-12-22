@@ -112,6 +112,40 @@ jobs:
           & (Join-Path $env:GITHUB_WORKSPACE "GenerateProjectFiles.bat")
           if ($LASTEXITCODE -ne 0) { throw "GenerateProjectFiles.bat failed with exit code $LASTEXITCODE" }
 
+      - name: Move bulky engine intermediates to the second runner volume
+        shell: pwsh
+        run: |
+          $intermediate = Join-Path $env:UE_ROOT "Engine\Intermediate"
+          $scratchRoot = "C:\ue59-build-scratch"
+          $scratch = Join-Path $scratchRoot "Engine\Intermediate"
+          New-Item -ItemType Directory -Force -Path $scratchRoot | Out-Null
+          $c = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+          $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='D:'"
+          $cFree = [math]::Round($c.FreeSpace / 1GB, 2)
+          Write-Host "C: free before intermediate relocation: $cFree GB"
+          if ($c.FreeSpace -lt 55GB) {
+            throw "C: has less than 55 GB free; refusing to relocate UE intermediates."
+          }
+          if (Test-Path $intermediate) {
+            $item = Get-Item -LiteralPath $intermediate -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+              Write-Host "Engine/Intermediate is already a junction; leaving it in place."
+            } else {
+              if (Test-Path $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
+              New-Item -ItemType Directory -Force -Path (Split-Path $scratch -Parent) | Out-Null
+              Move-Item -LiteralPath $intermediate -Destination $scratch
+              New-Item -ItemType Junction -Path $intermediate -Target $scratch | Out-Null
+              Write-Host "Moved Engine/Intermediate to C: and created a junction."
+            }
+          } else {
+            New-Item -ItemType Directory -Force -Path $scratch | Out-Null
+            New-Item -ItemType Junction -Path $intermediate -Target $scratch | Out-Null
+          }
+          $c = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+          $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='D:'"
+          Write-Host ("C: free after relocation: {0:N2} GB" -f ($c.FreeSpace / 1GB))
+          Write-Host ("D: free after relocation: {0:N2} GB" -f ($d.FreeSpace / 1GB))
+
       - name: Restore newest compatible checkpoint
         shell: pwsh
         run: |
@@ -180,7 +214,7 @@ jobs:
 
           reader = PartReader(parts)
           try:
-              with tarfile.open(fileobj=reader, mode="r|") as tf:
+              with tarfile.open(fileobj=reader, mode="r|gz") as tf:
                   tf.extractall(destination)
           finally:
               reader.close()
@@ -256,7 +290,7 @@ jobs:
               "Projects/ArkadyFilm/Binaries/Win64",
           ]
           try:
-              with tarfile.open(fileobj=writer, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+              with tarfile.open(fileobj=writer, mode="w|gz", compresslevel=1, format=tarfile.PAX_FORMAT) as tf:
                   for rel in paths:
                       full = os.path.join(root, rel.replace("/", os.sep))
                       if os.path.exists(full):
