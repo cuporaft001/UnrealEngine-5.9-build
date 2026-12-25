@@ -34,7 +34,7 @@ jobs:
     name: Build Win64 UnrealEditor and checkpoint
     if: github.event_name != 'create' || (github.event.ref_type == 'branch' && startsWith(github.event.ref, 'ue59-engine-launch-'))
     runs-on: windows-2022
-    timeout-minutes: 350
+    timeout-minutes: 360
     env:
       GH_TOKEN: ${{ github.token }}
       ENGINE_SHA: ${{ inputs.engine_source_sha || github.sha }}
@@ -263,9 +263,9 @@ jobs:
           $workspace = $env:UE_ROOT
           $buildBat = Join-Path $workspace "Engine\Build\BatchFiles\Build.bat"
           $log = Join-Path $env:RUNNER_TEMP "ue59-engine-build.log"
-          $cmdLine = '/d /s /c ""{0}" UnrealEditor Win64 Development -WaitMutex -NoHotReloadFromIDE -MaxParallel=2 -Progress -DisablePlugin=OpenXR+SteamVR+OculusVR+GoogleVR+MagicLeap+WindowsMixedReality+PICOXR+VarjoHMD > "{1}" 2>&1"' -f $buildBat, $log
+          $cmdLine = '/d /s /c ""{0}" UnrealEditor Win64 Development -WaitMutex -NoHotReloadFromIDE -MaxParallel=2 -Progress -DisablePlugin=OpenXR+SteamVR+OculusVR+GoogleVR+MagicLeap+WindowsMixedReality+PICOXR+VarjoHMD+MultiUserClient > "{1}" 2>&1"' -f $buildBat, $log
           $process = Start-Process -FilePath $env:ComSpec -ArgumentList $cmdLine -WorkingDirectory $workspace -PassThru
-          $nextCheckpoint = (Get-Date).AddMinutes(150)
+          $nextCheckpoint = (Get-Date).AddMinutes(90)
 
           function Save-Checkpoint {
             $generation = "checkpoint-$($env:GITHUB_RUN_ID)-$([DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'))"
@@ -374,7 +374,7 @@ jobs:
             $process.Refresh()
             if (-not $process.HasExited -and (Get-Date) -ge $nextCheckpoint) {
               Save-Checkpoint
-              $nextCheckpoint = $nextCheckpoint.AddMinutes(150)
+              $nextCheckpoint = $nextCheckpoint.AddMinutes(90)
             }
           }
           Get-Content $log -Tail 100
