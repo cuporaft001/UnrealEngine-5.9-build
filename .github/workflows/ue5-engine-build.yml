@@ -112,39 +112,71 @@ jobs:
           & (Join-Path $env:GITHUB_WORKSPACE "GenerateProjectFiles.bat")
           if ($LASTEXITCODE -ne 0) { throw "GenerateProjectFiles.bat failed with exit code $LASTEXITCODE" }
 
-      - name: Move bulky engine intermediates to the second runner volume
+      - name: Relocate all engine and plugin build outputs to the roomy volume
         shell: pwsh
         run: |
-          $intermediate = Join-Path $env:UE_ROOT "Engine\Intermediate"
-          $scratchRoot = "C:\ue59-build-scratch"
-          $scratch = Join-Path $scratchRoot "Engine\Intermediate"
-          New-Item -ItemType Directory -Force -Path $scratchRoot | Out-Null
+          $engineRoot = Join-Path $env:UE_ROOT "Engine"
+          $scratchRoot = "C:\\ue59-build-scratch\\Relocated"
           $c = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
           $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='D:'"
-          $cFree = [math]::Round($c.FreeSpace / 1GB, 2)
-          Write-Host "C: free before intermediate relocation: $cFree GB"
-          if ($c.FreeSpace -lt 55GB) {
-            throw "C: has less than 55 GB free; refusing to relocate UE intermediates."
-          }
-          if (Test-Path $intermediate) {
-            $item = Get-Item -LiteralPath $intermediate -Force
-            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-              Write-Host "Engine/Intermediate is already a junction; leaving it in place."
-            } else {
-              if (Test-Path $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
-              New-Item -ItemType Directory -Force -Path (Split-Path $scratch -Parent) | Out-Null
-              Move-Item -LiteralPath $intermediate -Destination $scratch
-              New-Item -ItemType Junction -Path $intermediate -Target $scratch | Out-Null
-              Write-Host "Moved Engine/Intermediate to C: and created a junction."
+          if (-not $c -or -not $d) { throw "Could not inspect C: and D: volumes" }
+          $cFree = [int64]$c.FreeSpace
+          $dFree = [int64]$d.FreeSpace
+          Write-Host ("C: free before relocation: {0:N2} GB" -f ($cFree / 1GB))
+          Write-Host ("D: free before relocation: {0:N2} GB" -f ($dFree / 1GB))
+          if ($cFree -lt 55GB) { throw "C: needs at least 55 GB free before moving generated build outputs." }
+          if ($dFree -lt 18GB) { throw "D: needs at least 18 GB free for checkpoint restore and staging." }
+
+          $candidates = [System.Collections.Generic.List[string]]::new()
+          $candidates.Add((Join-Path $engineRoot "Intermediate"))
+          $stack = [System.Collections.Generic.Stack[string]]::new()
+          $stack.Push((Join-Path $engineRoot "Plugins"))
+          while ($stack.Count -gt 0) {
+            $current = $stack.Pop()
+            if (-not (Test-Path -LiteralPath $current)) { continue }
+            foreach ($dir in Get-ChildItem -LiteralPath $current -Directory -Force) {
+              if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+              if ($dir.Name -eq "Intermediate" -or $dir.Name -eq "Binaries") {
+                $candidates.Add($dir.FullName)
+                continue
+              }
+              $stack.Push($dir.FullName)
             }
-          } else {
-            New-Item -ItemType Directory -Force -Path $scratch | Out-Null
-            New-Item -ItemType Junction -Path $intermediate -Target $scratch | Out-Null
           }
+
+          $unique = @($candidates | Select-Object -Unique)
+          $moveBytes = [int64]0
+          foreach ($source in $unique) {
+            if (-not (Test-Path -LiteralPath $source)) { continue }
+            $item = Get-Item -LiteralPath $source -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $bytes = (Get-ChildItem -LiteralPath $source -File -Recurse -Force -ErrorAction Stop | Measure-Object -Property Length -Sum).Sum
+            if ($null -ne $bytes) { $moveBytes += [int64]$bytes }
+          }
+          Write-Host ("Generated plugin/engine data to relocate: {0:N2} GB" -f ($moveBytes / 1GB))
+          if ($cFree -lt ($moveBytes + 20GB)) {
+            throw "C: lacks the required relocation capacity plus a 20 GB safety reserve."
+          }
+
+          foreach ($source in $unique) {
+            if (-not (Test-Path -LiteralPath $source)) { continue }
+            $item = Get-Item -LiteralPath $source -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $relative = $source.Substring($env:UE_ROOT.Length).TrimStart('\\')
+            $target = Join-Path $scratchRoot $relative
+            New-Item -ItemType Directory -Force -Path (Split-Path $target -Parent) | Out-Null
+            if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+            Move-Item -LiteralPath $source -Destination $target
+            New-Item -ItemType Junction -Path $source -Target $target | Out-Null
+            Write-Host "Relocated and junctioned: $relative"
+          }
+
           $c = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
           $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='D:'"
           Write-Host ("C: free after relocation: {0:N2} GB" -f ($c.FreeSpace / 1GB))
           Write-Host ("D: free after relocation: {0:N2} GB" -f ($d.FreeSpace / 1GB))
+          if ($c.FreeSpace -lt 20GB) { throw "C: has less than 20 GB free after relocation; refusing to start compilation." }
+          if ($d.FreeSpace -lt 12GB) { throw "D: has less than 12 GB free after relocation; checkpoint staging would be unsafe." }
 
       - name: Restore newest compatible checkpoint
         shell: pwsh
@@ -289,12 +321,24 @@ jobs:
               "Projects/ArkadyFilm/Intermediate",
               "Projects/ArkadyFilm/Binaries/Win64",
           ]
+          plugin_root = os.path.join(root, "Engine", "Plugins")
+          if os.path.isdir(plugin_root):
+              for current, dirs, files in os.walk(plugin_root, topdown=True, followlinks=False):
+                  for name in list(dirs):
+                      candidate = os.path.join(current, name)
+                      if name in ("Intermediate", "Binaries"):
+                          rel = os.path.relpath(candidate, root).replace(os.sep, "/")
+                          paths.append(rel)
+                          dirs.remove(name)
+                      elif os.path.islink(candidate) or (hasattr(os.path, "isjunction") and os.path.isjunction(candidate)):
+                          dirs.remove(name)
           try:
               with tarfile.open(fileobj=writer, mode="w|gz", compresslevel=1, format=tarfile.PAX_FORMAT) as tf:
-                  for rel in paths:
+                  for rel in dict.fromkeys(paths):
                       full = os.path.join(root, rel.replace("/", os.sep))
                       if os.path.exists(full):
-                          tf.add(full, arcname=rel, recursive=True, filter=stable_file)
+                          source = os.path.realpath(full) if (os.path.islink(full) or (hasattr(os.path, "isjunction") and os.path.isjunction(full))) else full
+                          tf.add(source, arcname=rel, recursive=True, filter=stable_file)
           finally:
               writer.close()
           print("Checkpoint tar bytes:", writer.total, "parts:", writer.part_count)
