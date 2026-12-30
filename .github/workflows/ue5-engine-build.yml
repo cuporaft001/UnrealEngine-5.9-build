@@ -24,6 +24,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: ue59-engine-build-${{ inputs.engine_source_ref || inputs.engine_source_sha || github.sha }}
@@ -266,6 +267,9 @@ jobs:
           $cmdLine = '/d /s /c ""{0}" UnrealEditor Win64 Development -WaitMutex -NoHotReloadFromIDE -MaxParallel=2 -Progress -DisablePlugin=OpenXR+SteamVR+OculusVR+GoogleVR+MagicLeap+WindowsMixedReality+PICOXR+VarjoHMD+MultiUserClient > "{1}" 2>&1"' -f $buildBat, $log
           $process = Start-Process -FilePath $env:ComSpec -ArgumentList $cmdLine -WorkingDirectory $workspace -PassThru
           $nextCheckpoint = (Get-Date).AddMinutes(90)
+          # Leave enough room under the 6-hour hosted-runner cap for checkpoint
+          # creation, upload, and workflow handoff. Each run compiles for 4 hours.
+          $buildStopAt = (Get-Date).AddMinutes(240)
 
           function Save-Checkpoint {
             $generation = "checkpoint-$($env:GITHUB_RUN_ID)-$([DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'))"
@@ -378,15 +382,32 @@ jobs:
             Write-Host "Removed local checkpoint chunks after successful upload."
           }
 
+          $continuationQueued = $false
           while (-not $process.HasExited) {
             Start-Sleep -Seconds 30
             $process.Refresh()
-            if (-not $process.HasExited -and (Get-Date) -ge $nextCheckpoint) {
+            if (-not $process.HasExited -and (Get-Date) -ge $nextCheckpoint -and (Get-Date) -lt $buildStopAt) {
               Save-Checkpoint
               $nextCheckpoint = $nextCheckpoint.AddMinutes(90)
             }
+            if (-not $process.HasExited -and (Get-Date) -ge $buildStopAt) {
+              Write-Host "Build slice reached 240 minutes; saving a final checkpoint before the runner limit."
+              Save-Checkpoint
+              Write-Host "Stopping this compiler process so the next runner can resume from the published checkpoint."
+              $process.Kill($true)
+              $process.WaitForExit()
+              gh workflow run ".github/workflows/ue5-engine-build.yml" --repo $env:GITHUB_REPOSITORY --ref "release" --field "engine_source_sha=$env:ENGINE_SHA"
+              if ($LASTEXITCODE -ne 0) { throw "Could not queue the next UE 5.9 build slice; checkpoint is preserved for manual resume." }
+              $continuationQueued = $true
+              Write-Host "Next UE 5.9 build slice queued successfully."
+              break
+            }
           }
           Get-Content $log -Tail 100
+          if ($continuationQueued) {
+            Write-Host "This run yielded cleanly; the queued run will restore the latest checkpoint."
+            exit 0
+          }
           if ($process.ExitCode -ne 0) {
             try { Save-Checkpoint } catch { Write-Warning $_ }
             throw "UnrealEditor build failed with exit code $($process.ExitCode)"
