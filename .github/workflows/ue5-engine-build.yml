@@ -35,7 +35,6 @@ concurrency:
 jobs:
   build-engine:
     name: Build Win64 UnrealEditor and checkpoint
-    if: github.event_name != 'create' || (github.event.ref_type == 'branch' && startsWith(github.event.ref, 'ue59-engine-launch-'))
     runs-on: windows-2022
     timeout-minutes: 360
     env:
