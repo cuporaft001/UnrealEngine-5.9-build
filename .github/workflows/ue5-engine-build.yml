@@ -93,6 +93,1377 @@ jobs:
             $sha = $Matches[1]
           }
           if ($sha -notmatch '^[0-9a-fA-F]{40}
+          Write-Host "Building exact source commit: $sha"
+
+      - name: Verify UE 5.9 source and runner capacity
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          if ($env:ENGINE_SHA -notmatch '^[0-9a-fA-F]{40}$') { throw "engine_source_sha must be a full 40-character commit SHA" }
+          if (-not (Test-Path "Engine/Build/BatchFiles/Build.bat")) { throw "Engine Build.bat missing" }
+          if (-not (Test-Path "Setup.bat")) { throw "Setup.bat missing" }
+          $v = Get-Content "Engine/Build/Build.version" -Raw | ConvertFrom-Json
+          if ($v.MajorVersion -ne 5 -or $v.MinorVersion -ne 9) { throw "Expected UE 5.9; found $($v.MajorVersion).$($v.MinorVersion)" }
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors
+          Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
+
+      - name: Download Unreal dependencies and generate UBT
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          $dependencyTool = Join-Path $env:GITHUB_WORKSPACE "Engine\Binaries\DotNET\GitDependencies\win-x64\GitDependencies.exe"
+          if (-not (Test-Path $dependencyTool)) { throw "GitDependencies.exe is missing: $dependencyTool" }
+          # Setup.bat also installs redistributables and pauses on failure. CI only needs
+          # the source dependencies, so call GitDependencies directly and preserve its exit code.
+          & $dependencyTool --prompt
+          if ($LASTEXITCODE -ne 0) { throw "GitDependencies failed with exit code $LASTEXITCODE" }
+          & (Join-Path $env:GITHUB_WORKSPACE "GenerateProjectFiles.bat")
+          if ($LASTEXITCODE -ne 0) { throw "GenerateProjectFiles.bat failed with exit code $LASTEXITCODE" }
+
+      - name: Relocate all engine and plugin build outputs to the roomy volume
+        shell: pwsh
+        run: |
+          $engineRoot = Join-Path $env:UE_ROOT "Engine"
+          $scratchRoot = "C:\\ue59-build-scratch\\Relocated"
+          $c = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+          $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='D:'"
+          if (-not $c -or -not $d) { throw "Could not inspect C: and D: volumes" }
+          $cFree = [int64]$c.FreeSpace
+          $dFree = [int64]$d.FreeSpace
+          Write-Host ("C: free before relocation: {0:N2} GB" -f ($cFree / 1GB))
+          Write-Host ("D: free before relocation: {0:N2} GB" -f ($dFree / 1GB))
+          if ($cFree -lt 55GB) { throw "C: needs at least 55 GB free before moving generated build outputs." }
+          if ($dFree -lt 18GB) { throw "D: needs at least 18 GB free for checkpoint restore and staging." }
+
+          $candidates = [System.Collections.Generic.List[string]]::new()
+          $candidates.Add((Join-Path $engineRoot "Intermediate"))
+          $stack = [System.Collections.Generic.Stack[string]]::new()
+          $stack.Push((Join-Path $engineRoot "Plugins"))
+          while ($stack.Count -gt 0) {
+            $current = $stack.Pop()
+            if (-not (Test-Path -LiteralPath $current)) { continue }
+            foreach ($dir in Get-ChildItem -LiteralPath $current -Directory -Force) {
+              if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+              if ($dir.Name -eq "Intermediate" -or $dir.Name -eq "Binaries") {
+                $candidates.Add($dir.FullName)
+                continue
+              }
+              $stack.Push($dir.FullName)
+            }
+          }
+
+          $unique = @($candidates | Select-Object -Unique)
+          $moveBytes = [int64]0
+          foreach ($source in $unique) {
+            if (-not (Test-Path -LiteralPath $source)) { continue }
+            $item = Get-Item -LiteralPath $source -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $bytes = (Get-ChildItem -LiteralPath $source -File -Recurse -Force -ErrorAction Stop | Measure-Object -Property Length -Sum).Sum
+            if ($null -ne $bytes) { $moveBytes += [int64]$bytes }
+          }
+          Write-Host ("Generated plugin/engine data to relocate: {0:N2} GB" -f ($moveBytes / 1GB))
+          if ($cFree -lt ($moveBytes + 20GB)) {
+            throw "C: lacks the required relocation capacity plus a 20 GB safety reserve."
+          }
+
+          foreach ($source in $unique) {
+            if (-not (Test-Path -LiteralPath $source)) { continue }
+            $item = Get-Item -LiteralPath $source -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $relative = $source.Substring($env:UE_ROOT.Length).TrimStart('\\')
+            $target = Join-Path $scratchRoot $relative
+            New-Item -ItemType Directory -Force -Path (Split-Path $target -Parent) | Out-Null
+            if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+            Move-Item -LiteralPath $source -Destination $target
+            New-Item -ItemType Junction -Path $source -Target $target | Out-Null
+            Write-Host "Relocated and junctioned: $relative"
+          }
+
+          $c = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+          $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='D:'"
+          Write-Host ("C: free after relocation: {0:N2} GB" -f ($c.FreeSpace / 1GB))
+          Write-Host ("D: free after relocation: {0:N2} GB" -f ($d.FreeSpace / 1GB))
+          if ($c.FreeSpace -lt 20GB) { throw "C: has less than 20 GB free after relocation; refusing to start compilation." }
+          if ($d.FreeSpace -lt 12GB) { throw "D: has less than 12 GB free after relocation; checkpoint staging would be unsafe." }
+
+      - name: Restore newest compatible checkpoint
+        shell: pwsh
+        run: |
+          $tag = $env:CHECKPOINT_TAG
+          $restore = Join-Path $env:RUNNER_TEMP "checkpoint-restore"
+          New-Item -ItemType Directory -Force -Path $restore | Out-Null
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "No checkpoint release for this exact source commit; starting clean."
+            exit 0
+          }
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern "checkpoint-latest.txt" --dir $restore
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "No checkpoint manifest found; starting clean."
+            exit 0
+          }
+          $manifestLines = Get-Content (Join-Path $restore "checkpoint-latest.txt")
+          $generation = $manifestLines[0].Trim()
+          if ($generation -notmatch '^checkpoint-[A-Za-z0-9T-]+$') { throw "Invalid checkpoint manifest" }
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern "$generation.part*" --dir $restore
+          if ($LASTEXITCODE -ne 0) { throw "Could not download checkpoint parts" }
+          $hashEntries = @($manifestLines | Select-Object -Skip 1)
+          if (-not $hashEntries) { throw "Checkpoint manifest contains no hashes" }
+          foreach ($line in $hashEntries) {
+            if ($line -notmatch '^sha256=([^|]+)\|([0-9A-Fa-f]{64})$') { throw "Invalid checkpoint hash entry: $line" }
+            $partPath = Join-Path $restore $Matches[1]
+            if (-not (Test-Path $partPath)) { throw "Checkpoint part missing: $($Matches[1])" }
+            $actual = (Get-FileHash $partPath -Algorithm SHA256).Hash
+            if ($actual -ne $Matches[2]) { throw "Checkpoint SHA-256 mismatch: $($Matches[1])" }
+          }
+          $restoreScript = @'
+          import glob, os, sys, tarfile
+          folder, generation, destination = sys.argv[1:4]
+          parts = sorted(glob.glob(os.path.join(folder, generation + ".part*")))
+          if not parts: raise SystemExit("No checkpoint chunks found")
+
+          class PartReader:
+              def __init__(self, paths):
+                  self.paths, self.index, self.current = paths, 0, None
+              def read(self, size=-1):
+                  if size is None or size < 0:
+                      chunks = []
+                      while True:
+                          block = self.read(1024 * 1024)
+                          if not block: break
+                          chunks.append(block)
+                      return b"".join(chunks)
+                  chunks, remaining = [], size
+                  while remaining > 0:
+                      if self.current is None:
+                          if self.index >= len(self.paths): break
+                          self.current = open(self.paths[self.index], "rb")
+                      block = self.current.read(remaining)
+                      if not block:
+                          self.current.close()
+                          self.current = None
+                          self.index += 1
+                          continue
+                      chunks.append(block)
+                      remaining -= len(block)
+                  return b"".join(chunks)
+              def close(self):
+                  if self.current is not None:
+                      self.current.close()
+                      self.current = None
+
+          reader = PartReader(parts)
+          try:
+              with tarfile.open(fileobj=reader, mode="r|gz") as tf:
+                  tf.extractall(destination)
+          finally:
+              reader.close()
+          for part in parts:
+              if os.path.exists(part): os.remove(part)
+          print("Restored checkpoint by streaming", len(parts), "parts; no combined tar file created")
+          '@
+          $restoreScript | python - $restore $generation $env:UE_ROOT
+          if ($LASTEXITCODE -ne 0) { throw "Checkpoint extraction failed" }
+
+      - name: Build UnrealEditor Win64 Development with periodic checkpoints
+        shell: pwsh
+        run: |
+          $workspace = $env:UE_ROOT
+          $buildBat = Join-Path $workspace "Engine\Build\BatchFiles\Build.bat"
+          $log = Join-Path $env:RUNNER_TEMP "ue59-engine-build.log"
+          $cmdLine = '/d /s /c ""{0}" UnrealEditor Win64 Development -WaitMutex -NoHotReloadFromIDE -MaxParallel=2 -Progress -DisablePlugin=OpenXR+SteamVR+OculusVR+GoogleVR+MagicLeap+WindowsMixedReality+PICOXR+VarjoHMD+MultiUserClient > "{1}" 2>&1"' -f $buildBat, $log
+          $process = Start-Process -FilePath $env:ComSpec -ArgumentList $cmdLine -WorkingDirectory $workspace -PassThru
+          $nextCheckpoint = (Get-Date).AddMinutes(90)
+          # Leave enough room under the 6-hour hosted-runner cap for checkpoint
+          # creation, upload, and workflow handoff. Each run compiles for 4 hours.
+          $buildStopAt = (Get-Date).AddMinutes(240)
+
+          function Save-Checkpoint {
+            $generation = "checkpoint-$($env:GITHUB_RUN_ID)-$([DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'))"
+            # Runner temp is on D:, the constrained workspace volume. Keep the
+            # multi-GB checkpoint chunks on C:, which holds the relocated build outputs.
+            $checkpointRoot = "C:\ue59-checkpoint-staging"
+            $cDisk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+            if (-not $cDisk -or $cDisk.FreeSpace -lt 15GB) {
+              $freeGB = if ($cDisk) { [math]::Round($cDisk.FreeSpace / 1GB, 2) } else { "unknown" }
+              throw "C: has only $freeGB GB free; at least 15 GB is required to stage the checkpoint safely."
+            }
+            New-Item -ItemType Directory -Force -Path $checkpointRoot | Out-Null
+            $outDir = Join-Path $checkpointRoot $generation
+            New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+            $snapshotScript = @'
+          import os, sys, tarfile, time
+          root, outdir, generation, chunk_size = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+          stable_before = time.time() - 600
+
+          def stable_file(info):
+              # A file touched in the last 10 minutes may still be written by UBT/MSVC.
+              # Skip it; the next incremental build will regenerate that output.
+              if info.isfile() and info.mtime > stable_before:
+                  return None
+              return info
+
+          class ChunkedWriter:
+              def __init__(self, folder, prefix, size):
+                  self.folder, self.prefix, self.chunk_size = folder, prefix, size
+                  self.part_count, self.total, self.current, self.current_size = 0, 0, None, 0
+              def _open_part(self):
+                  name = os.path.join(self.folder, self.prefix + ".part" + str(self.part_count).zfill(3))
+                  self.current = open(name, "wb")
+                  self.current_size = 0
+                  self.part_count += 1
+              def write(self, data):
+                  view, offset = memoryview(data), 0
+                  while offset < len(view):
+                      if self.current is None: self._open_part()
+                      count = min(len(view) - offset, self.chunk_size - self.current_size)
+                      self.current.write(view[offset:offset + count])
+                      self.current_size += count
+                      self.total += count
+                      offset += count
+                      if self.current_size == self.chunk_size:
+                          self.current.close()
+                          self.current = None
+                  return len(view)
+              def flush(self):
+                  if self.current is not None: self.current.flush()
+              def close(self):
+                  if self.current is not None:
+                      self.current.flush()
+                      self.current.close()
+                      self.current = None
+
+          writer = ChunkedWriter(outdir, generation, chunk_size)
+          paths = [
+              "Engine/Intermediate",
+              "Engine/Binaries/Win64",
+              "Engine/Binaries/DotNET",
+              "Projects/ArkadyFilm/Intermediate",
+              "Projects/ArkadyFilm/Binaries/Win64",
+          ]
+          plugin_root = os.path.join(root, "Engine", "Plugins")
+          if os.path.isdir(plugin_root):
+              for current, dirs, files in os.walk(plugin_root, topdown=True, followlinks=False):
+                  for name in list(dirs):
+                      candidate = os.path.join(current, name)
+                      if name in ("Intermediate", "Binaries"):
+                          rel = os.path.relpath(candidate, root).replace(os.sep, "/")
+                          paths.append(rel)
+                          dirs.remove(name)
+                      elif os.path.islink(candidate) or (hasattr(os.path, "isjunction") and os.path.isjunction(candidate)):
+                          dirs.remove(name)
+          try:
+              with tarfile.open(fileobj=writer, mode="w|gz", compresslevel=1, format=tarfile.PAX_FORMAT) as tf:
+                  for rel in dict.fromkeys(paths):
+                      full = os.path.join(root, rel.replace("/", os.sep))
+                      if os.path.exists(full):
+                          source = os.path.realpath(full) if (os.path.islink(full) or (hasattr(os.path, "isjunction") and os.path.isjunction(full))) else full
+                          tf.add(source, arcname=rel, recursive=True, filter=stable_file)
+          finally:
+              writer.close()
+          print("Checkpoint tar bytes:", writer.total, "parts:", writer.part_count)
+          '@
+            $snapshotScript | python - $workspace $outDir $generation $env:CHUNK_BYTES
+            if ($LASTEXITCODE -ne 0) { throw "Checkpoint archive creation failed" }
+            $parts = Get-ChildItem $outDir -Filter "$generation.part*" -File | Sort-Object Name
+            if (-not $parts) { throw "Checkpoint archive produced no chunks" }
+            gh release view $env:CHECKPOINT_TAG --repo $env:GITHUB_REPOSITORY *> $null
+            if ($LASTEXITCODE -ne 0) {
+              gh release create $env:CHECKPOINT_TAG --repo $env:GITHUB_REPOSITORY --draft --target $env:ENGINE_SHA --title "UE 5.9 checkpoints $($env:ENGINE_SHA.Substring(0,8))" --notes "Temporary build-state release for source commit $env:ENGINE_SHA. PAX tar checkpoints preserve timestamps."
+              if ($LASTEXITCODE -ne 0) { throw "Could not create checkpoint draft release" }
+            }
+            $manifest = Join-Path $outDir "checkpoint-latest.txt"
+            $manifestLines = @($generation)
+            foreach ($part in $parts) {
+              $hash = (Get-FileHash $part.FullName -Algorithm SHA256).Hash
+              $manifestLines += "sha256=$($part.Name)|$hash"
+            }
+            Set-Content -Path $manifest -Value $manifestLines -Encoding ascii
+            $uploadFiles = @($parts | ForEach-Object { $_.FullName })
+            & gh release upload $env:CHECKPOINT_TAG @uploadFiles --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Checkpoint part upload failed" }
+            gh release upload $env:CHECKPOINT_TAG $manifest --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Checkpoint manifest upload failed" }
+            Write-Host "Published checkpoint generation $generation"
+            Remove-Item $outDir -Recurse -Force
+            Write-Host "Removed local checkpoint chunks after successful upload."
+          }
+
+          $continuationQueued = $false
+          while (-not $process.HasExited) {
+            Start-Sleep -Seconds 30
+            $process.Refresh()
+            if (-not $process.HasExited -and (Get-Date) -ge $nextCheckpoint -and (Get-Date) -lt $buildStopAt) {
+              Save-Checkpoint
+              $nextCheckpoint = $nextCheckpoint.AddMinutes(90)
+            }
+            if (-not $process.HasExited -and (Get-Date) -ge $buildStopAt) {
+              Write-Host "Build slice reached 240 minutes; saving a final checkpoint before the runner limit."
+              Save-Checkpoint
+              Write-Host "Stopping this compiler process so the next runner can resume from the published checkpoint."
+              $process.Kill($true)
+              $process.WaitForExit()
+              gh workflow run ".github/workflows/ue5-engine-build.yml" --repo $env:GITHUB_REPOSITORY --ref "release" --field "engine_source_sha=$env:ENGINE_SHA"
+              if ($LASTEXITCODE -ne 0) { throw "Could not queue the next UE 5.9 build slice; checkpoint is preserved for manual resume." }
+              $continuationQueued = $true
+              Write-Host "Next UE 5.9 build slice queued successfully."
+              break
+            }
+          }
+          Get-Content $log -Tail 100
+          if ($continuationQueued) {
+            Write-Host "This run yielded cleanly; the queued run will restore the latest checkpoint."
+            exit 0
+          }
+          if ($process.ExitCode -ne 0) {
+            try { Save-Checkpoint } catch { Write-Warning $_ }
+            throw "UnrealEditor build failed with exit code $($process.ExitCode)"
+          }
+          Save-Checkpoint
+          "SUCCESS $env:ENGINE_SHA" | Set-Content (Join-Path $env:RUNNER_TEMP "engine-build-status.txt")
+          gh release upload $env:CHECKPOINT_TAG (Join-Path $env:RUNNER_TEMP "engine-build-status.txt") --repo $env:GITHUB_REPOSITORY --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Could not publish engine build success marker" }
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: UE59-Engine-Build-Log-${{ github.run_id }}
+          path: ${{ runner.temp }}/ue59-engine-build.log
+          if-no-files-found: ignore
+          retention-days: 7
+) { throw "Could not resolve exact checked-out source SHA" }
+          "ENGINE_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CHECKPOINT_TAG=ue59-checkpoint-$sha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Building exact source commit: $sha"
+
+      - name: Verify UE 5.9 source and runner capacity
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          if ($env:ENGINE_SHA -notmatch '^[0-9a-fA-F]{40}$') { throw "engine_source_sha must be a full 40-character commit SHA" }
+          if (-not (Test-Path "Engine/Build/BatchFiles/Build.bat")) { throw "Engine Build.bat missing" }
+          if (-not (Test-Path "Setup.bat")) { throw "Setup.bat missing" }
+          $v = Get-Content "Engine/Build/Build.version" -Raw | ConvertFrom-Json
+          if ($v.MajorVersion -ne 5 -or $v.MinorVersion -ne 9) { throw "Expected UE 5.9; found $($v.MajorVersion).$($v.MinorVersion)" }
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors
+          Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
+
+      - name: Download Unreal dependencies and generate UBT
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          $dependencyTool = Join-Path $env:GITHUB_WORKSPACE "Engine\Binaries\DotNET\GitDependencies\win-x64\GitDependencies.exe"
+          if (-not (Test-Path $dependencyTool)) { throw "GitDependencies.exe is missing: $dependencyTool" }
+          # Setup.bat also installs redistributables and pauses on failure. CI only needs
+          # the source dependencies, so call GitDependencies directly and preserve its exit code.
+          & $dependencyTool --prompt
+          if ($LASTEXITCODE -ne 0) { throw "GitDependencies failed with exit code $LASTEXITCODE" }
+          & (Join-Path $env:GITHUB_WORKSPACE "GenerateProjectFiles.bat")
+          if ($LASTEXITCODE -ne 0) { throw "GenerateProjectFiles.bat failed with exit code $LASTEXITCODE" }
+
+      - name: Relocate all engine and plugin build outputs to the roomy volume
+        shell: pwsh
+        run: |
+          $engineRoot = Join-Path $env:UE_ROOT "Engine"
+          $scratchRoot = "C:\\ue59-build-scratch\\Relocated"
+          $c = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+          $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='D:'"
+          if (-not $c -or -not $d) { throw "Could not inspect C: and D: volumes" }
+          $cFree = [int64]$c.FreeSpace
+          $dFree = [int64]$d.FreeSpace
+          Write-Host ("C: free before relocation: {0:N2} GB" -f ($cFree / 1GB))
+          Write-Host ("D: free before relocation: {0:N2} GB" -f ($dFree / 1GB))
+          if ($cFree -lt 55GB) { throw "C: needs at least 55 GB free before moving generated build outputs." }
+          if ($dFree -lt 18GB) { throw "D: needs at least 18 GB free for checkpoint restore and staging." }
+
+          $candidates = [System.Collections.Generic.List[string]]::new()
+          $candidates.Add((Join-Path $engineRoot "Intermediate"))
+          $stack = [System.Collections.Generic.Stack[string]]::new()
+          $stack.Push((Join-Path $engineRoot "Plugins"))
+          while ($stack.Count -gt 0) {
+            $current = $stack.Pop()
+            if (-not (Test-Path -LiteralPath $current)) { continue }
+            foreach ($dir in Get-ChildItem -LiteralPath $current -Directory -Force) {
+              if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+              if ($dir.Name -eq "Intermediate" -or $dir.Name -eq "Binaries") {
+                $candidates.Add($dir.FullName)
+                continue
+              }
+              $stack.Push($dir.FullName)
+            }
+          }
+
+          $unique = @($candidates | Select-Object -Unique)
+          $moveBytes = [int64]0
+          foreach ($source in $unique) {
+            if (-not (Test-Path -LiteralPath $source)) { continue }
+            $item = Get-Item -LiteralPath $source -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $bytes = (Get-ChildItem -LiteralPath $source -File -Recurse -Force -ErrorAction Stop | Measure-Object -Property Length -Sum).Sum
+            if ($null -ne $bytes) { $moveBytes += [int64]$bytes }
+          }
+          Write-Host ("Generated plugin/engine data to relocate: {0:N2} GB" -f ($moveBytes / 1GB))
+          if ($cFree -lt ($moveBytes + 20GB)) {
+            throw "C: lacks the required relocation capacity plus a 20 GB safety reserve."
+          }
+
+          foreach ($source in $unique) {
+            if (-not (Test-Path -LiteralPath $source)) { continue }
+            $item = Get-Item -LiteralPath $source -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $relative = $source.Substring($env:UE_ROOT.Length).TrimStart('\\')
+            $target = Join-Path $scratchRoot $relative
+            New-Item -ItemType Directory -Force -Path (Split-Path $target -Parent) | Out-Null
+            if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+            Move-Item -LiteralPath $source -Destination $target
+            New-Item -ItemType Junction -Path $source -Target $target | Out-Null
+            Write-Host "Relocated and junctioned: $relative"
+          }
+
+          $c = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+          $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='D:'"
+          Write-Host ("C: free after relocation: {0:N2} GB" -f ($c.FreeSpace / 1GB))
+          Write-Host ("D: free after relocation: {0:N2} GB" -f ($d.FreeSpace / 1GB))
+          if ($c.FreeSpace -lt 20GB) { throw "C: has less than 20 GB free after relocation; refusing to start compilation." }
+          if ($d.FreeSpace -lt 12GB) { throw "D: has less than 12 GB free after relocation; checkpoint staging would be unsafe." }
+
+      - name: Restore newest compatible checkpoint
+        shell: pwsh
+        run: |
+          $tag = $env:CHECKPOINT_TAG
+          $restore = Join-Path $env:RUNNER_TEMP "checkpoint-restore"
+          New-Item -ItemType Directory -Force -Path $restore | Out-Null
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "No checkpoint release for this exact source commit; starting clean."
+            exit 0
+          }
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern "checkpoint-latest.txt" --dir $restore
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "No checkpoint manifest found; starting clean."
+            exit 0
+          }
+          $manifestLines = Get-Content (Join-Path $restore "checkpoint-latest.txt")
+          $generation = $manifestLines[0].Trim()
+          if ($generation -notmatch '^checkpoint-[A-Za-z0-9T-]+$') { throw "Invalid checkpoint manifest" }
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern "$generation.part*" --dir $restore
+          if ($LASTEXITCODE -ne 0) { throw "Could not download checkpoint parts" }
+          $hashEntries = @($manifestLines | Select-Object -Skip 1)
+          if (-not $hashEntries) { throw "Checkpoint manifest contains no hashes" }
+          foreach ($line in $hashEntries) {
+            if ($line -notmatch '^sha256=([^|]+)\|([0-9A-Fa-f]{64})$') { throw "Invalid checkpoint hash entry: $line" }
+            $partPath = Join-Path $restore $Matches[1]
+            if (-not (Test-Path $partPath)) { throw "Checkpoint part missing: $($Matches[1])" }
+            $actual = (Get-FileHash $partPath -Algorithm SHA256).Hash
+            if ($actual -ne $Matches[2]) { throw "Checkpoint SHA-256 mismatch: $($Matches[1])" }
+          }
+          $restoreScript = @'
+          import glob, os, sys, tarfile
+          folder, generation, destination = sys.argv[1:4]
+          parts = sorted(glob.glob(os.path.join(folder, generation + ".part*")))
+          if not parts: raise SystemExit("No checkpoint chunks found")
+
+          class PartReader:
+              def __init__(self, paths):
+                  self.paths, self.index, self.current = paths, 0, None
+              def read(self, size=-1):
+                  if size is None or size < 0:
+                      chunks = []
+                      while True:
+                          block = self.read(1024 * 1024)
+                          if not block: break
+                          chunks.append(block)
+                      return b"".join(chunks)
+                  chunks, remaining = [], size
+                  while remaining > 0:
+                      if self.current is None:
+                          if self.index >= len(self.paths): break
+                          self.current = open(self.paths[self.index], "rb")
+                      block = self.current.read(remaining)
+                      if not block:
+                          self.current.close()
+                          self.current = None
+                          self.index += 1
+                          continue
+                      chunks.append(block)
+                      remaining -= len(block)
+                  return b"".join(chunks)
+              def close(self):
+                  if self.current is not None:
+                      self.current.close()
+                      self.current = None
+
+          reader = PartReader(parts)
+          try:
+              with tarfile.open(fileobj=reader, mode="r|gz") as tf:
+                  tf.extractall(destination)
+          finally:
+              reader.close()
+          for part in parts:
+              if os.path.exists(part): os.remove(part)
+          print("Restored checkpoint by streaming", len(parts), "parts; no combined tar file created")
+          '@
+          $restoreScript | python - $restore $generation $env:UE_ROOT
+          if ($LASTEXITCODE -ne 0) { throw "Checkpoint extraction failed" }
+
+      - name: Build UnrealEditor Win64 Development with periodic checkpoints
+        shell: pwsh
+        run: |
+          $workspace = $env:UE_ROOT
+          $buildBat = Join-Path $workspace "Engine\Build\BatchFiles\Build.bat"
+          $log = Join-Path $env:RUNNER_TEMP "ue59-engine-build.log"
+          $cmdLine = '/d /s /c ""{0}" UnrealEditor Win64 Development -WaitMutex -NoHotReloadFromIDE -MaxParallel=2 -Progress -DisablePlugin=OpenXR+SteamVR+OculusVR+GoogleVR+MagicLeap+WindowsMixedReality+PICOXR+VarjoHMD+MultiUserClient > "{1}" 2>&1"' -f $buildBat, $log
+          $process = Start-Process -FilePath $env:ComSpec -ArgumentList $cmdLine -WorkingDirectory $workspace -PassThru
+          $nextCheckpoint = (Get-Date).AddMinutes(90)
+          # Leave enough room under the 6-hour hosted-runner cap for checkpoint
+          # creation, upload, and workflow handoff. Each run compiles for 4 hours.
+          $buildStopAt = (Get-Date).AddMinutes(240)
+
+          function Save-Checkpoint {
+            $generation = "checkpoint-$($env:GITHUB_RUN_ID)-$([DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'))"
+            # Runner temp is on D:, the constrained workspace volume. Keep the
+            # multi-GB checkpoint chunks on C:, which holds the relocated build outputs.
+            $checkpointRoot = "C:\ue59-checkpoint-staging"
+            $cDisk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+            if (-not $cDisk -or $cDisk.FreeSpace -lt 15GB) {
+              $freeGB = if ($cDisk) { [math]::Round($cDisk.FreeSpace / 1GB, 2) } else { "unknown" }
+              throw "C: has only $freeGB GB free; at least 15 GB is required to stage the checkpoint safely."
+            }
+            New-Item -ItemType Directory -Force -Path $checkpointRoot | Out-Null
+            $outDir = Join-Path $checkpointRoot $generation
+            New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+            $snapshotScript = @'
+          import os, sys, tarfile, time
+          root, outdir, generation, chunk_size = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+          stable_before = time.time() - 600
+
+          def stable_file(info):
+              # A file touched in the last 10 minutes may still be written by UBT/MSVC.
+              # Skip it; the next incremental build will regenerate that output.
+              if info.isfile() and info.mtime > stable_before:
+                  return None
+              return info
+
+          class ChunkedWriter:
+              def __init__(self, folder, prefix, size):
+                  self.folder, self.prefix, self.chunk_size = folder, prefix, size
+                  self.part_count, self.total, self.current, self.current_size = 0, 0, None, 0
+              def _open_part(self):
+                  name = os.path.join(self.folder, self.prefix + ".part" + str(self.part_count).zfill(3))
+                  self.current = open(name, "wb")
+                  self.current_size = 0
+                  self.part_count += 1
+              def write(self, data):
+                  view, offset = memoryview(data), 0
+                  while offset < len(view):
+                      if self.current is None: self._open_part()
+                      count = min(len(view) - offset, self.chunk_size - self.current_size)
+                      self.current.write(view[offset:offset + count])
+                      self.current_size += count
+                      self.total += count
+                      offset += count
+                      if self.current_size == self.chunk_size:
+                          self.current.close()
+                          self.current = None
+                  return len(view)
+              def flush(self):
+                  if self.current is not None: self.current.flush()
+              def close(self):
+                  if self.current is not None:
+                      self.current.flush()
+                      self.current.close()
+                      self.current = None
+
+          writer = ChunkedWriter(outdir, generation, chunk_size)
+          paths = [
+              "Engine/Intermediate",
+              "Engine/Binaries/Win64",
+              "Engine/Binaries/DotNET",
+              "Projects/ArkadyFilm/Intermediate",
+              "Projects/ArkadyFilm/Binaries/Win64",
+          ]
+          plugin_root = os.path.join(root, "Engine", "Plugins")
+          if os.path.isdir(plugin_root):
+              for current, dirs, files in os.walk(plugin_root, topdown=True, followlinks=False):
+                  for name in list(dirs):
+                      candidate = os.path.join(current, name)
+                      if name in ("Intermediate", "Binaries"):
+                          rel = os.path.relpath(candidate, root).replace(os.sep, "/")
+                          paths.append(rel)
+                          dirs.remove(name)
+                      elif os.path.islink(candidate) or (hasattr(os.path, "isjunction") and os.path.isjunction(candidate)):
+                          dirs.remove(name)
+          try:
+              with tarfile.open(fileobj=writer, mode="w|gz", compresslevel=1, format=tarfile.PAX_FORMAT) as tf:
+                  for rel in dict.fromkeys(paths):
+                      full = os.path.join(root, rel.replace("/", os.sep))
+                      if os.path.exists(full):
+                          source = os.path.realpath(full) if (os.path.islink(full) or (hasattr(os.path, "isjunction") and os.path.isjunction(full))) else full
+                          tf.add(source, arcname=rel, recursive=True, filter=stable_file)
+          finally:
+              writer.close()
+          print("Checkpoint tar bytes:", writer.total, "parts:", writer.part_count)
+          '@
+            $snapshotScript | python - $workspace $outDir $generation $env:CHUNK_BYTES
+            if ($LASTEXITCODE -ne 0) { throw "Checkpoint archive creation failed" }
+            $parts = Get-ChildItem $outDir -Filter "$generation.part*" -File | Sort-Object Name
+            if (-not $parts) { throw "Checkpoint archive produced no chunks" }
+            gh release view $env:CHECKPOINT_TAG --repo $env:GITHUB_REPOSITORY *> $null
+            if ($LASTEXITCODE -ne 0) {
+              gh release create $env:CHECKPOINT_TAG --repo $env:GITHUB_REPOSITORY --draft --target $env:ENGINE_SHA --title "UE 5.9 checkpoints $($env:ENGINE_SHA.Substring(0,8))" --notes "Temporary build-state release for source commit $env:ENGINE_SHA. PAX tar checkpoints preserve timestamps."
+              if ($LASTEXITCODE -ne 0) { throw "Could not create checkpoint draft release" }
+            }
+            $manifest = Join-Path $outDir "checkpoint-latest.txt"
+            $manifestLines = @($generation)
+            foreach ($part in $parts) {
+              $hash = (Get-FileHash $part.FullName -Algorithm SHA256).Hash
+              $manifestLines += "sha256=$($part.Name)|$hash"
+            }
+            Set-Content -Path $manifest -Value $manifestLines -Encoding ascii
+            $uploadFiles = @($parts | ForEach-Object { $_.FullName })
+            & gh release upload $env:CHECKPOINT_TAG @uploadFiles --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Checkpoint part upload failed" }
+            gh release upload $env:CHECKPOINT_TAG $manifest --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Checkpoint manifest upload failed" }
+            Write-Host "Published checkpoint generation $generation"
+            Remove-Item $outDir -Recurse -Force
+            Write-Host "Removed local checkpoint chunks after successful upload."
+          }
+
+          $continuationQueued = $false
+          while (-not $process.HasExited) {
+            Start-Sleep -Seconds 30
+            $process.Refresh()
+            if (-not $process.HasExited -and (Get-Date) -ge $nextCheckpoint -and (Get-Date) -lt $buildStopAt) {
+              Save-Checkpoint
+              $nextCheckpoint = $nextCheckpoint.AddMinutes(90)
+            }
+            if (-not $process.HasExited -and (Get-Date) -ge $buildStopAt) {
+              Write-Host "Build slice reached 240 minutes; saving a final checkpoint before the runner limit."
+              Save-Checkpoint
+              Write-Host "Stopping this compiler process so the next runner can resume from the published checkpoint."
+              $process.Kill($true)
+              $process.WaitForExit()
+              gh workflow run ".github/workflows/ue5-engine-build.yml" --repo $env:GITHUB_REPOSITORY --ref "release" --field "engine_source_sha=$env:ENGINE_SHA"
+              if ($LASTEXITCODE -ne 0) { throw "Could not queue the next UE 5.9 build slice; checkpoint is preserved for manual resume." }
+              $continuationQueued = $true
+              Write-Host "Next UE 5.9 build slice queued successfully."
+              break
+            }
+          }
+          Get-Content $log -Tail 100
+          if ($continuationQueued) {
+            Write-Host "This run yielded cleanly; the queued run will restore the latest checkpoint."
+            exit 0
+          }
+          if ($process.ExitCode -ne 0) {
+            try { Save-Checkpoint } catch { Write-Warning $_ }
+            throw "UnrealEditor build failed with exit code $($process.ExitCode)"
+          }
+          Save-Checkpoint
+          "SUCCESS $env:ENGINE_SHA" | Set-Content (Join-Path $env:RUNNER_TEMP "engine-build-status.txt")
+          gh release upload $env:CHECKPOINT_TAG (Join-Path $env:RUNNER_TEMP "engine-build-status.txt") --repo $env:GITHUB_REPOSITORY --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Could not publish engine build success marker" }
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: UE59-Engine-Build-Log-${{ github.run_id }}
+          path: ${{ runner.temp }}/ue59-engine-build.log
+          if-no-files-found: ignore
+          retention-days: 7
+) { throw "Resolved source SHA is not a full 40-character commit: $sha" }
+          "ENGINE_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CHECKPOINT_TAG=ue59-checkpoint-$sha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Building exact source commit: $sha"
+
+      - name: Verify UE 5.9 source and runner capacity
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          if ($env:ENGINE_SHA -notmatch '^[0-9a-fA-F]{40}$') { throw "engine_source_sha must be a full 40-character commit SHA" }
+          if (-not (Test-Path "Engine/Build/BatchFiles/Build.bat")) { throw "Engine Build.bat missing" }
+          if (-not (Test-Path "Setup.bat")) { throw "Setup.bat missing" }
+          $v = Get-Content "Engine/Build/Build.version" -Raw | ConvertFrom-Json
+          if ($v.MajorVersion -ne 5 -or $v.MinorVersion -ne 9) { throw "Expected UE 5.9; found $($v.MajorVersion).$($v.MinorVersion)" }
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors
+          Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
+
+      - name: Download Unreal dependencies and generate UBT
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          $dependencyTool = Join-Path $env:GITHUB_WORKSPACE "Engine\Binaries\DotNET\GitDependencies\win-x64\GitDependencies.exe"
+          if (-not (Test-Path $dependencyTool)) { throw "GitDependencies.exe is missing: $dependencyTool" }
+          # Setup.bat also installs redistributables and pauses on failure. CI only needs
+          # the source dependencies, so call GitDependencies directly and preserve its exit code.
+          & $dependencyTool --prompt
+          if ($LASTEXITCODE -ne 0) { throw "GitDependencies failed with exit code $LASTEXITCODE" }
+          & (Join-Path $env:GITHUB_WORKSPACE "GenerateProjectFiles.bat")
+          if ($LASTEXITCODE -ne 0) { throw "GenerateProjectFiles.bat failed with exit code $LASTEXITCODE" }
+
+      - name: Relocate all engine and plugin build outputs to the roomy volume
+        shell: pwsh
+        run: |
+          $engineRoot = Join-Path $env:UE_ROOT "Engine"
+          $scratchRoot = "C:\\ue59-build-scratch\\Relocated"
+          $c = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+          $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='D:'"
+          if (-not $c -or -not $d) { throw "Could not inspect C: and D: volumes" }
+          $cFree = [int64]$c.FreeSpace
+          $dFree = [int64]$d.FreeSpace
+          Write-Host ("C: free before relocation: {0:N2} GB" -f ($cFree / 1GB))
+          Write-Host ("D: free before relocation: {0:N2} GB" -f ($dFree / 1GB))
+          if ($cFree -lt 55GB) { throw "C: needs at least 55 GB free before moving generated build outputs." }
+          if ($dFree -lt 18GB) { throw "D: needs at least 18 GB free for checkpoint restore and staging." }
+
+          $candidates = [System.Collections.Generic.List[string]]::new()
+          $candidates.Add((Join-Path $engineRoot "Intermediate"))
+          $stack = [System.Collections.Generic.Stack[string]]::new()
+          $stack.Push((Join-Path $engineRoot "Plugins"))
+          while ($stack.Count -gt 0) {
+            $current = $stack.Pop()
+            if (-not (Test-Path -LiteralPath $current)) { continue }
+            foreach ($dir in Get-ChildItem -LiteralPath $current -Directory -Force) {
+              if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+              if ($dir.Name -eq "Intermediate" -or $dir.Name -eq "Binaries") {
+                $candidates.Add($dir.FullName)
+                continue
+              }
+              $stack.Push($dir.FullName)
+            }
+          }
+
+          $unique = @($candidates | Select-Object -Unique)
+          $moveBytes = [int64]0
+          foreach ($source in $unique) {
+            if (-not (Test-Path -LiteralPath $source)) { continue }
+            $item = Get-Item -LiteralPath $source -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $bytes = (Get-ChildItem -LiteralPath $source -File -Recurse -Force -ErrorAction Stop | Measure-Object -Property Length -Sum).Sum
+            if ($null -ne $bytes) { $moveBytes += [int64]$bytes }
+          }
+          Write-Host ("Generated plugin/engine data to relocate: {0:N2} GB" -f ($moveBytes / 1GB))
+          if ($cFree -lt ($moveBytes + 20GB)) {
+            throw "C: lacks the required relocation capacity plus a 20 GB safety reserve."
+          }
+
+          foreach ($source in $unique) {
+            if (-not (Test-Path -LiteralPath $source)) { continue }
+            $item = Get-Item -LiteralPath $source -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $relative = $source.Substring($env:UE_ROOT.Length).TrimStart('\\')
+            $target = Join-Path $scratchRoot $relative
+            New-Item -ItemType Directory -Force -Path (Split-Path $target -Parent) | Out-Null
+            if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+            Move-Item -LiteralPath $source -Destination $target
+            New-Item -ItemType Junction -Path $source -Target $target | Out-Null
+            Write-Host "Relocated and junctioned: $relative"
+          }
+
+          $c = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+          $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='D:'"
+          Write-Host ("C: free after relocation: {0:N2} GB" -f ($c.FreeSpace / 1GB))
+          Write-Host ("D: free after relocation: {0:N2} GB" -f ($d.FreeSpace / 1GB))
+          if ($c.FreeSpace -lt 20GB) { throw "C: has less than 20 GB free after relocation; refusing to start compilation." }
+          if ($d.FreeSpace -lt 12GB) { throw "D: has less than 12 GB free after relocation; checkpoint staging would be unsafe." }
+
+      - name: Restore newest compatible checkpoint
+        shell: pwsh
+        run: |
+          $tag = $env:CHECKPOINT_TAG
+          $restore = Join-Path $env:RUNNER_TEMP "checkpoint-restore"
+          New-Item -ItemType Directory -Force -Path $restore | Out-Null
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "No checkpoint release for this exact source commit; starting clean."
+            exit 0
+          }
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern "checkpoint-latest.txt" --dir $restore
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "No checkpoint manifest found; starting clean."
+            exit 0
+          }
+          $manifestLines = Get-Content (Join-Path $restore "checkpoint-latest.txt")
+          $generation = $manifestLines[0].Trim()
+          if ($generation -notmatch '^checkpoint-[A-Za-z0-9T-]+$') { throw "Invalid checkpoint manifest" }
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern "$generation.part*" --dir $restore
+          if ($LASTEXITCODE -ne 0) { throw "Could not download checkpoint parts" }
+          $hashEntries = @($manifestLines | Select-Object -Skip 1)
+          if (-not $hashEntries) { throw "Checkpoint manifest contains no hashes" }
+          foreach ($line in $hashEntries) {
+            if ($line -notmatch '^sha256=([^|]+)\|([0-9A-Fa-f]{64})$') { throw "Invalid checkpoint hash entry: $line" }
+            $partPath = Join-Path $restore $Matches[1]
+            if (-not (Test-Path $partPath)) { throw "Checkpoint part missing: $($Matches[1])" }
+            $actual = (Get-FileHash $partPath -Algorithm SHA256).Hash
+            if ($actual -ne $Matches[2]) { throw "Checkpoint SHA-256 mismatch: $($Matches[1])" }
+          }
+          $restoreScript = @'
+          import glob, os, sys, tarfile
+          folder, generation, destination = sys.argv[1:4]
+          parts = sorted(glob.glob(os.path.join(folder, generation + ".part*")))
+          if not parts: raise SystemExit("No checkpoint chunks found")
+
+          class PartReader:
+              def __init__(self, paths):
+                  self.paths, self.index, self.current = paths, 0, None
+              def read(self, size=-1):
+                  if size is None or size < 0:
+                      chunks = []
+                      while True:
+                          block = self.read(1024 * 1024)
+                          if not block: break
+                          chunks.append(block)
+                      return b"".join(chunks)
+                  chunks, remaining = [], size
+                  while remaining > 0:
+                      if self.current is None:
+                          if self.index >= len(self.paths): break
+                          self.current = open(self.paths[self.index], "rb")
+                      block = self.current.read(remaining)
+                      if not block:
+                          self.current.close()
+                          self.current = None
+                          self.index += 1
+                          continue
+                      chunks.append(block)
+                      remaining -= len(block)
+                  return b"".join(chunks)
+              def close(self):
+                  if self.current is not None:
+                      self.current.close()
+                      self.current = None
+
+          reader = PartReader(parts)
+          try:
+              with tarfile.open(fileobj=reader, mode="r|gz") as tf:
+                  tf.extractall(destination)
+          finally:
+              reader.close()
+          for part in parts:
+              if os.path.exists(part): os.remove(part)
+          print("Restored checkpoint by streaming", len(parts), "parts; no combined tar file created")
+          '@
+          $restoreScript | python - $restore $generation $env:UE_ROOT
+          if ($LASTEXITCODE -ne 0) { throw "Checkpoint extraction failed" }
+
+      - name: Build UnrealEditor Win64 Development with periodic checkpoints
+        shell: pwsh
+        run: |
+          $workspace = $env:UE_ROOT
+          $buildBat = Join-Path $workspace "Engine\Build\BatchFiles\Build.bat"
+          $log = Join-Path $env:RUNNER_TEMP "ue59-engine-build.log"
+          $cmdLine = '/d /s /c ""{0}" UnrealEditor Win64 Development -WaitMutex -NoHotReloadFromIDE -MaxParallel=2 -Progress -DisablePlugin=OpenXR+SteamVR+OculusVR+GoogleVR+MagicLeap+WindowsMixedReality+PICOXR+VarjoHMD+MultiUserClient > "{1}" 2>&1"' -f $buildBat, $log
+          $process = Start-Process -FilePath $env:ComSpec -ArgumentList $cmdLine -WorkingDirectory $workspace -PassThru
+          $nextCheckpoint = (Get-Date).AddMinutes(90)
+          # Leave enough room under the 6-hour hosted-runner cap for checkpoint
+          # creation, upload, and workflow handoff. Each run compiles for 4 hours.
+          $buildStopAt = (Get-Date).AddMinutes(240)
+
+          function Save-Checkpoint {
+            $generation = "checkpoint-$($env:GITHUB_RUN_ID)-$([DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'))"
+            # Runner temp is on D:, the constrained workspace volume. Keep the
+            # multi-GB checkpoint chunks on C:, which holds the relocated build outputs.
+            $checkpointRoot = "C:\ue59-checkpoint-staging"
+            $cDisk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+            if (-not $cDisk -or $cDisk.FreeSpace -lt 15GB) {
+              $freeGB = if ($cDisk) { [math]::Round($cDisk.FreeSpace / 1GB, 2) } else { "unknown" }
+              throw "C: has only $freeGB GB free; at least 15 GB is required to stage the checkpoint safely."
+            }
+            New-Item -ItemType Directory -Force -Path $checkpointRoot | Out-Null
+            $outDir = Join-Path $checkpointRoot $generation
+            New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+            $snapshotScript = @'
+          import os, sys, tarfile, time
+          root, outdir, generation, chunk_size = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+          stable_before = time.time() - 600
+
+          def stable_file(info):
+              # A file touched in the last 10 minutes may still be written by UBT/MSVC.
+              # Skip it; the next incremental build will regenerate that output.
+              if info.isfile() and info.mtime > stable_before:
+                  return None
+              return info
+
+          class ChunkedWriter:
+              def __init__(self, folder, prefix, size):
+                  self.folder, self.prefix, self.chunk_size = folder, prefix, size
+                  self.part_count, self.total, self.current, self.current_size = 0, 0, None, 0
+              def _open_part(self):
+                  name = os.path.join(self.folder, self.prefix + ".part" + str(self.part_count).zfill(3))
+                  self.current = open(name, "wb")
+                  self.current_size = 0
+                  self.part_count += 1
+              def write(self, data):
+                  view, offset = memoryview(data), 0
+                  while offset < len(view):
+                      if self.current is None: self._open_part()
+                      count = min(len(view) - offset, self.chunk_size - self.current_size)
+                      self.current.write(view[offset:offset + count])
+                      self.current_size += count
+                      self.total += count
+                      offset += count
+                      if self.current_size == self.chunk_size:
+                          self.current.close()
+                          self.current = None
+                  return len(view)
+              def flush(self):
+                  if self.current is not None: self.current.flush()
+              def close(self):
+                  if self.current is not None:
+                      self.current.flush()
+                      self.current.close()
+                      self.current = None
+
+          writer = ChunkedWriter(outdir, generation, chunk_size)
+          paths = [
+              "Engine/Intermediate",
+              "Engine/Binaries/Win64",
+              "Engine/Binaries/DotNET",
+              "Projects/ArkadyFilm/Intermediate",
+              "Projects/ArkadyFilm/Binaries/Win64",
+          ]
+          plugin_root = os.path.join(root, "Engine", "Plugins")
+          if os.path.isdir(plugin_root):
+              for current, dirs, files in os.walk(plugin_root, topdown=True, followlinks=False):
+                  for name in list(dirs):
+                      candidate = os.path.join(current, name)
+                      if name in ("Intermediate", "Binaries"):
+                          rel = os.path.relpath(candidate, root).replace(os.sep, "/")
+                          paths.append(rel)
+                          dirs.remove(name)
+                      elif os.path.islink(candidate) or (hasattr(os.path, "isjunction") and os.path.isjunction(candidate)):
+                          dirs.remove(name)
+          try:
+              with tarfile.open(fileobj=writer, mode="w|gz", compresslevel=1, format=tarfile.PAX_FORMAT) as tf:
+                  for rel in dict.fromkeys(paths):
+                      full = os.path.join(root, rel.replace("/", os.sep))
+                      if os.path.exists(full):
+                          source = os.path.realpath(full) if (os.path.islink(full) or (hasattr(os.path, "isjunction") and os.path.isjunction(full))) else full
+                          tf.add(source, arcname=rel, recursive=True, filter=stable_file)
+          finally:
+              writer.close()
+          print("Checkpoint tar bytes:", writer.total, "parts:", writer.part_count)
+          '@
+            $snapshotScript | python - $workspace $outDir $generation $env:CHUNK_BYTES
+            if ($LASTEXITCODE -ne 0) { throw "Checkpoint archive creation failed" }
+            $parts = Get-ChildItem $outDir -Filter "$generation.part*" -File | Sort-Object Name
+            if (-not $parts) { throw "Checkpoint archive produced no chunks" }
+            gh release view $env:CHECKPOINT_TAG --repo $env:GITHUB_REPOSITORY *> $null
+            if ($LASTEXITCODE -ne 0) {
+              gh release create $env:CHECKPOINT_TAG --repo $env:GITHUB_REPOSITORY --draft --target $env:ENGINE_SHA --title "UE 5.9 checkpoints $($env:ENGINE_SHA.Substring(0,8))" --notes "Temporary build-state release for source commit $env:ENGINE_SHA. PAX tar checkpoints preserve timestamps."
+              if ($LASTEXITCODE -ne 0) { throw "Could not create checkpoint draft release" }
+            }
+            $manifest = Join-Path $outDir "checkpoint-latest.txt"
+            $manifestLines = @($generation)
+            foreach ($part in $parts) {
+              $hash = (Get-FileHash $part.FullName -Algorithm SHA256).Hash
+              $manifestLines += "sha256=$($part.Name)|$hash"
+            }
+            Set-Content -Path $manifest -Value $manifestLines -Encoding ascii
+            $uploadFiles = @($parts | ForEach-Object { $_.FullName })
+            & gh release upload $env:CHECKPOINT_TAG @uploadFiles --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Checkpoint part upload failed" }
+            gh release upload $env:CHECKPOINT_TAG $manifest --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Checkpoint manifest upload failed" }
+            Write-Host "Published checkpoint generation $generation"
+            Remove-Item $outDir -Recurse -Force
+            Write-Host "Removed local checkpoint chunks after successful upload."
+          }
+
+          $continuationQueued = $false
+          while (-not $process.HasExited) {
+            Start-Sleep -Seconds 30
+            $process.Refresh()
+            if (-not $process.HasExited -and (Get-Date) -ge $nextCheckpoint -and (Get-Date) -lt $buildStopAt) {
+              Save-Checkpoint
+              $nextCheckpoint = $nextCheckpoint.AddMinutes(90)
+            }
+            if (-not $process.HasExited -and (Get-Date) -ge $buildStopAt) {
+              Write-Host "Build slice reached 240 minutes; saving a final checkpoint before the runner limit."
+              Save-Checkpoint
+              Write-Host "Stopping this compiler process so the next runner can resume from the published checkpoint."
+              $process.Kill($true)
+              $process.WaitForExit()
+              gh workflow run ".github/workflows/ue5-engine-build.yml" --repo $env:GITHUB_REPOSITORY --ref "release" --field "engine_source_sha=$env:ENGINE_SHA"
+              if ($LASTEXITCODE -ne 0) { throw "Could not queue the next UE 5.9 build slice; checkpoint is preserved for manual resume." }
+              $continuationQueued = $true
+              Write-Host "Next UE 5.9 build slice queued successfully."
+              break
+            }
+          }
+          Get-Content $log -Tail 100
+          if ($continuationQueued) {
+            Write-Host "This run yielded cleanly; the queued run will restore the latest checkpoint."
+            exit 0
+          }
+          if ($process.ExitCode -ne 0) {
+            try { Save-Checkpoint } catch { Write-Warning $_ }
+            throw "UnrealEditor build failed with exit code $($process.ExitCode)"
+          }
+          Save-Checkpoint
+          "SUCCESS $env:ENGINE_SHA" | Set-Content (Join-Path $env:RUNNER_TEMP "engine-build-status.txt")
+          gh release upload $env:CHECKPOINT_TAG (Join-Path $env:RUNNER_TEMP "engine-build-status.txt") --repo $env:GITHUB_REPOSITORY --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Could not publish engine build success marker" }
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: UE59-Engine-Build-Log-${{ github.run_id }}
+          path: ${{ runner.temp }}/ue59-engine-build.log
+          if-no-files-found: ignore
+          retention-days: 7
+) { throw "Could not resolve exact checked-out source SHA" }
+          "ENGINE_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CHECKPOINT_TAG=ue59-checkpoint-$sha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Building exact source commit: $sha"
+
+      - name: Verify UE 5.9 source and runner capacity
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          if ($env:ENGINE_SHA -notmatch '^[0-9a-fA-F]{40}$') { throw "engine_source_sha must be a full 40-character commit SHA" }
+          if (-not (Test-Path "Engine/Build/BatchFiles/Build.bat")) { throw "Engine Build.bat missing" }
+          if (-not (Test-Path "Setup.bat")) { throw "Setup.bat missing" }
+          $v = Get-Content "Engine/Build/Build.version" -Raw | ConvertFrom-Json
+          if ($v.MajorVersion -ne 5 -or $v.MinorVersion -ne 9) { throw "Expected UE 5.9; found $($v.MajorVersion).$($v.MinorVersion)" }
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors
+          Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
+
+      - name: Download Unreal dependencies and generate UBT
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          $dependencyTool = Join-Path $env:GITHUB_WORKSPACE "Engine\Binaries\DotNET\GitDependencies\win-x64\GitDependencies.exe"
+          if (-not (Test-Path $dependencyTool)) { throw "GitDependencies.exe is missing: $dependencyTool" }
+          # Setup.bat also installs redistributables and pauses on failure. CI only needs
+          # the source dependencies, so call GitDependencies directly and preserve its exit code.
+          & $dependencyTool --prompt
+          if ($LASTEXITCODE -ne 0) { throw "GitDependencies failed with exit code $LASTEXITCODE" }
+          & (Join-Path $env:GITHUB_WORKSPACE "GenerateProjectFiles.bat")
+          if ($LASTEXITCODE -ne 0) { throw "GenerateProjectFiles.bat failed with exit code $LASTEXITCODE" }
+
+      - name: Relocate all engine and plugin build outputs to the roomy volume
+        shell: pwsh
+        run: |
+          $engineRoot = Join-Path $env:UE_ROOT "Engine"
+          $scratchRoot = "C:\\ue59-build-scratch\\Relocated"
+          $c = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+          $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='D:'"
+          if (-not $c -or -not $d) { throw "Could not inspect C: and D: volumes" }
+          $cFree = [int64]$c.FreeSpace
+          $dFree = [int64]$d.FreeSpace
+          Write-Host ("C: free before relocation: {0:N2} GB" -f ($cFree / 1GB))
+          Write-Host ("D: free before relocation: {0:N2} GB" -f ($dFree / 1GB))
+          if ($cFree -lt 55GB) { throw "C: needs at least 55 GB free before moving generated build outputs." }
+          if ($dFree -lt 18GB) { throw "D: needs at least 18 GB free for checkpoint restore and staging." }
+
+          $candidates = [System.Collections.Generic.List[string]]::new()
+          $candidates.Add((Join-Path $engineRoot "Intermediate"))
+          $stack = [System.Collections.Generic.Stack[string]]::new()
+          $stack.Push((Join-Path $engineRoot "Plugins"))
+          while ($stack.Count -gt 0) {
+            $current = $stack.Pop()
+            if (-not (Test-Path -LiteralPath $current)) { continue }
+            foreach ($dir in Get-ChildItem -LiteralPath $current -Directory -Force) {
+              if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+              if ($dir.Name -eq "Intermediate" -or $dir.Name -eq "Binaries") {
+                $candidates.Add($dir.FullName)
+                continue
+              }
+              $stack.Push($dir.FullName)
+            }
+          }
+
+          $unique = @($candidates | Select-Object -Unique)
+          $moveBytes = [int64]0
+          foreach ($source in $unique) {
+            if (-not (Test-Path -LiteralPath $source)) { continue }
+            $item = Get-Item -LiteralPath $source -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $bytes = (Get-ChildItem -LiteralPath $source -File -Recurse -Force -ErrorAction Stop | Measure-Object -Property Length -Sum).Sum
+            if ($null -ne $bytes) { $moveBytes += [int64]$bytes }
+          }
+          Write-Host ("Generated plugin/engine data to relocate: {0:N2} GB" -f ($moveBytes / 1GB))
+          if ($cFree -lt ($moveBytes + 20GB)) {
+            throw "C: lacks the required relocation capacity plus a 20 GB safety reserve."
+          }
+
+          foreach ($source in $unique) {
+            if (-not (Test-Path -LiteralPath $source)) { continue }
+            $item = Get-Item -LiteralPath $source -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $relative = $source.Substring($env:UE_ROOT.Length).TrimStart('\\')
+            $target = Join-Path $scratchRoot $relative
+            New-Item -ItemType Directory -Force -Path (Split-Path $target -Parent) | Out-Null
+            if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+            Move-Item -LiteralPath $source -Destination $target
+            New-Item -ItemType Junction -Path $source -Target $target | Out-Null
+            Write-Host "Relocated and junctioned: $relative"
+          }
+
+          $c = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+          $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='D:'"
+          Write-Host ("C: free after relocation: {0:N2} GB" -f ($c.FreeSpace / 1GB))
+          Write-Host ("D: free after relocation: {0:N2} GB" -f ($d.FreeSpace / 1GB))
+          if ($c.FreeSpace -lt 20GB) { throw "C: has less than 20 GB free after relocation; refusing to start compilation." }
+          if ($d.FreeSpace -lt 12GB) { throw "D: has less than 12 GB free after relocation; checkpoint staging would be unsafe." }
+
+      - name: Restore newest compatible checkpoint
+        shell: pwsh
+        run: |
+          $tag = $env:CHECKPOINT_TAG
+          $restore = Join-Path $env:RUNNER_TEMP "checkpoint-restore"
+          New-Item -ItemType Directory -Force -Path $restore | Out-Null
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "No checkpoint release for this exact source commit; starting clean."
+            exit 0
+          }
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern "checkpoint-latest.txt" --dir $restore
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "No checkpoint manifest found; starting clean."
+            exit 0
+          }
+          $manifestLines = Get-Content (Join-Path $restore "checkpoint-latest.txt")
+          $generation = $manifestLines[0].Trim()
+          if ($generation -notmatch '^checkpoint-[A-Za-z0-9T-]+$') { throw "Invalid checkpoint manifest" }
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern "$generation.part*" --dir $restore
+          if ($LASTEXITCODE -ne 0) { throw "Could not download checkpoint parts" }
+          $hashEntries = @($manifestLines | Select-Object -Skip 1)
+          if (-not $hashEntries) { throw "Checkpoint manifest contains no hashes" }
+          foreach ($line in $hashEntries) {
+            if ($line -notmatch '^sha256=([^|]+)\|([0-9A-Fa-f]{64})$') { throw "Invalid checkpoint hash entry: $line" }
+            $partPath = Join-Path $restore $Matches[1]
+            if (-not (Test-Path $partPath)) { throw "Checkpoint part missing: $($Matches[1])" }
+            $actual = (Get-FileHash $partPath -Algorithm SHA256).Hash
+            if ($actual -ne $Matches[2]) { throw "Checkpoint SHA-256 mismatch: $($Matches[1])" }
+          }
+          $restoreScript = @'
+          import glob, os, sys, tarfile
+          folder, generation, destination = sys.argv[1:4]
+          parts = sorted(glob.glob(os.path.join(folder, generation + ".part*")))
+          if not parts: raise SystemExit("No checkpoint chunks found")
+
+          class PartReader:
+              def __init__(self, paths):
+                  self.paths, self.index, self.current = paths, 0, None
+              def read(self, size=-1):
+                  if size is None or size < 0:
+                      chunks = []
+                      while True:
+                          block = self.read(1024 * 1024)
+                          if not block: break
+                          chunks.append(block)
+                      return b"".join(chunks)
+                  chunks, remaining = [], size
+                  while remaining > 0:
+                      if self.current is None:
+                          if self.index >= len(self.paths): break
+                          self.current = open(self.paths[self.index], "rb")
+                      block = self.current.read(remaining)
+                      if not block:
+                          self.current.close()
+                          self.current = None
+                          self.index += 1
+                          continue
+                      chunks.append(block)
+                      remaining -= len(block)
+                  return b"".join(chunks)
+              def close(self):
+                  if self.current is not None:
+                      self.current.close()
+                      self.current = None
+
+          reader = PartReader(parts)
+          try:
+              with tarfile.open(fileobj=reader, mode="r|gz") as tf:
+                  tf.extractall(destination)
+          finally:
+              reader.close()
+          for part in parts:
+              if os.path.exists(part): os.remove(part)
+          print("Restored checkpoint by streaming", len(parts), "parts; no combined tar file created")
+          '@
+          $restoreScript | python - $restore $generation $env:UE_ROOT
+          if ($LASTEXITCODE -ne 0) { throw "Checkpoint extraction failed" }
+
+      - name: Build UnrealEditor Win64 Development with periodic checkpoints
+        shell: pwsh
+        run: |
+          $workspace = $env:UE_ROOT
+          $buildBat = Join-Path $workspace "Engine\Build\BatchFiles\Build.bat"
+          $log = Join-Path $env:RUNNER_TEMP "ue59-engine-build.log"
+          $cmdLine = '/d /s /c ""{0}" UnrealEditor Win64 Development -WaitMutex -NoHotReloadFromIDE -MaxParallel=2 -Progress -DisablePlugin=OpenXR+SteamVR+OculusVR+GoogleVR+MagicLeap+WindowsMixedReality+PICOXR+VarjoHMD+MultiUserClient > "{1}" 2>&1"' -f $buildBat, $log
+          $process = Start-Process -FilePath $env:ComSpec -ArgumentList $cmdLine -WorkingDirectory $workspace -PassThru
+          $nextCheckpoint = (Get-Date).AddMinutes(90)
+          # Leave enough room under the 6-hour hosted-runner cap for checkpoint
+          # creation, upload, and workflow handoff. Each run compiles for 4 hours.
+          $buildStopAt = (Get-Date).AddMinutes(240)
+
+          function Save-Checkpoint {
+            $generation = "checkpoint-$($env:GITHUB_RUN_ID)-$([DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'))"
+            # Runner temp is on D:, the constrained workspace volume. Keep the
+            # multi-GB checkpoint chunks on C:, which holds the relocated build outputs.
+            $checkpointRoot = "C:\ue59-checkpoint-staging"
+            $cDisk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+            if (-not $cDisk -or $cDisk.FreeSpace -lt 15GB) {
+              $freeGB = if ($cDisk) { [math]::Round($cDisk.FreeSpace / 1GB, 2) } else { "unknown" }
+              throw "C: has only $freeGB GB free; at least 15 GB is required to stage the checkpoint safely."
+            }
+            New-Item -ItemType Directory -Force -Path $checkpointRoot | Out-Null
+            $outDir = Join-Path $checkpointRoot $generation
+            New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+            $snapshotScript = @'
+          import os, sys, tarfile, time
+          root, outdir, generation, chunk_size = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+          stable_before = time.time() - 600
+
+          def stable_file(info):
+              # A file touched in the last 10 minutes may still be written by UBT/MSVC.
+              # Skip it; the next incremental build will regenerate that output.
+              if info.isfile() and info.mtime > stable_before:
+                  return None
+              return info
+
+          class ChunkedWriter:
+              def __init__(self, folder, prefix, size):
+                  self.folder, self.prefix, self.chunk_size = folder, prefix, size
+                  self.part_count, self.total, self.current, self.current_size = 0, 0, None, 0
+              def _open_part(self):
+                  name = os.path.join(self.folder, self.prefix + ".part" + str(self.part_count).zfill(3))
+                  self.current = open(name, "wb")
+                  self.current_size = 0
+                  self.part_count += 1
+              def write(self, data):
+                  view, offset = memoryview(data), 0
+                  while offset < len(view):
+                      if self.current is None: self._open_part()
+                      count = min(len(view) - offset, self.chunk_size - self.current_size)
+                      self.current.write(view[offset:offset + count])
+                      self.current_size += count
+                      self.total += count
+                      offset += count
+                      if self.current_size == self.chunk_size:
+                          self.current.close()
+                          self.current = None
+                  return len(view)
+              def flush(self):
+                  if self.current is not None: self.current.flush()
+              def close(self):
+                  if self.current is not None:
+                      self.current.flush()
+                      self.current.close()
+                      self.current = None
+
+          writer = ChunkedWriter(outdir, generation, chunk_size)
+          paths = [
+              "Engine/Intermediate",
+              "Engine/Binaries/Win64",
+              "Engine/Binaries/DotNET",
+              "Projects/ArkadyFilm/Intermediate",
+              "Projects/ArkadyFilm/Binaries/Win64",
+          ]
+          plugin_root = os.path.join(root, "Engine", "Plugins")
+          if os.path.isdir(plugin_root):
+              for current, dirs, files in os.walk(plugin_root, topdown=True, followlinks=False):
+                  for name in list(dirs):
+                      candidate = os.path.join(current, name)
+                      if name in ("Intermediate", "Binaries"):
+                          rel = os.path.relpath(candidate, root).replace(os.sep, "/")
+                          paths.append(rel)
+                          dirs.remove(name)
+                      elif os.path.islink(candidate) or (hasattr(os.path, "isjunction") and os.path.isjunction(candidate)):
+                          dirs.remove(name)
+          try:
+              with tarfile.open(fileobj=writer, mode="w|gz", compresslevel=1, format=tarfile.PAX_FORMAT) as tf:
+                  for rel in dict.fromkeys(paths):
+                      full = os.path.join(root, rel.replace("/", os.sep))
+                      if os.path.exists(full):
+                          source = os.path.realpath(full) if (os.path.islink(full) or (hasattr(os.path, "isjunction") and os.path.isjunction(full))) else full
+                          tf.add(source, arcname=rel, recursive=True, filter=stable_file)
+          finally:
+              writer.close()
+          print("Checkpoint tar bytes:", writer.total, "parts:", writer.part_count)
+          '@
+            $snapshotScript | python - $workspace $outDir $generation $env:CHUNK_BYTES
+            if ($LASTEXITCODE -ne 0) { throw "Checkpoint archive creation failed" }
+            $parts = Get-ChildItem $outDir -Filter "$generation.part*" -File | Sort-Object Name
+            if (-not $parts) { throw "Checkpoint archive produced no chunks" }
+            gh release view $env:CHECKPOINT_TAG --repo $env:GITHUB_REPOSITORY *> $null
+            if ($LASTEXITCODE -ne 0) {
+              gh release create $env:CHECKPOINT_TAG --repo $env:GITHUB_REPOSITORY --draft --target $env:ENGINE_SHA --title "UE 5.9 checkpoints $($env:ENGINE_SHA.Substring(0,8))" --notes "Temporary build-state release for source commit $env:ENGINE_SHA. PAX tar checkpoints preserve timestamps."
+              if ($LASTEXITCODE -ne 0) { throw "Could not create checkpoint draft release" }
+            }
+            $manifest = Join-Path $outDir "checkpoint-latest.txt"
+            $manifestLines = @($generation)
+            foreach ($part in $parts) {
+              $hash = (Get-FileHash $part.FullName -Algorithm SHA256).Hash
+              $manifestLines += "sha256=$($part.Name)|$hash"
+            }
+            Set-Content -Path $manifest -Value $manifestLines -Encoding ascii
+            $uploadFiles = @($parts | ForEach-Object { $_.FullName })
+            & gh release upload $env:CHECKPOINT_TAG @uploadFiles --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Checkpoint part upload failed" }
+            gh release upload $env:CHECKPOINT_TAG $manifest --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Checkpoint manifest upload failed" }
+            Write-Host "Published checkpoint generation $generation"
+            Remove-Item $outDir -Recurse -Force
+            Write-Host "Removed local checkpoint chunks after successful upload."
+          }
+
+          $continuationQueued = $false
+          while (-not $process.HasExited) {
+            Start-Sleep -Seconds 30
+            $process.Refresh()
+            if (-not $process.HasExited -and (Get-Date) -ge $nextCheckpoint -and (Get-Date) -lt $buildStopAt) {
+              Save-Checkpoint
+              $nextCheckpoint = $nextCheckpoint.AddMinutes(90)
+            }
+            if (-not $process.HasExited -and (Get-Date) -ge $buildStopAt) {
+              Write-Host "Build slice reached 240 minutes; saving a final checkpoint before the runner limit."
+              Save-Checkpoint
+              Write-Host "Stopping this compiler process so the next runner can resume from the published checkpoint."
+              $process.Kill($true)
+              $process.WaitForExit()
+              gh workflow run ".github/workflows/ue5-engine-build.yml" --repo $env:GITHUB_REPOSITORY --ref "release" --field "engine_source_sha=$env:ENGINE_SHA"
+              if ($LASTEXITCODE -ne 0) { throw "Could not queue the next UE 5.9 build slice; checkpoint is preserved for manual resume." }
+              $continuationQueued = $true
+              Write-Host "Next UE 5.9 build slice queued successfully."
+              break
+            }
+          }
+          Get-Content $log -Tail 100
+          if ($continuationQueued) {
+            Write-Host "This run yielded cleanly; the queued run will restore the latest checkpoint."
+            exit 0
+          }
+          if ($process.ExitCode -ne 0) {
+            try { Save-Checkpoint } catch { Write-Warning $_ }
+            throw "UnrealEditor build failed with exit code $($process.ExitCode)"
+          }
+          Save-Checkpoint
+          "SUCCESS $env:ENGINE_SHA" | Set-Content (Join-Path $env:RUNNER_TEMP "engine-build-status.txt")
+          gh release upload $env:CHECKPOINT_TAG (Join-Path $env:RUNNER_TEMP "engine-build-status.txt") --repo $env:GITHUB_REPOSITORY --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Could not publish engine build success marker" }
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: UE59-Engine-Build-Log-${{ github.run_id }}
+          path: ${{ runner.temp }}/ue59-engine-build.log
+          if-no-files-found: ignore
+          retention-days: 7
+) { throw "Resolved source SHA is not a full 40-character commit: $sha" }
+          "ENGINE_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "CHECKPOINT_TAG=ue59-checkpoint-$sha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "Building exact source commit: $sha"
 
