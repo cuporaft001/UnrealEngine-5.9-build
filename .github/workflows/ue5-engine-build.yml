@@ -12,6 +12,8 @@ on:
         required: false
         type: string
   push:
+    branches:
+      - "ue59-engine-launch-*"
     tags:
       - "ue59-engine-build-*"
   create:
