@@ -45,7 +45,9 @@ jobs:
       - name: Checkout exact engine source revision
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.engine_source_ref || inputs.engine_source_sha || github.sha }}
+          # For the create-event launch branch, check out the branch itself;
+          # for manual/reusable runs, prefer the explicit source SHA/ref.
+          ref: ${{ inputs.engine_source_ref || inputs.engine_source_sha || github.ref }}
           fetch-depth: 1
           lfs: false
           submodules: false
